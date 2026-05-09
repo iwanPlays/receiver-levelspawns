@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Receiver Unity Prefab Spawn Analyzer</title>
+<style>
+body {
+    font-family: Arial, sans-serif;
+    background: #222;
+    color: #eee;
+    margin: 20px;
+}
+
+#dropzone {
+    border: 2px dashed #888;
+    padding: 40px;
+    text-align: center;
+    background: #2d2d2d;
+    margin-bottom: 20px;
+}
+
+#dropzone.dragover {
+    background: #3a3a3a;
+}
+
+.console {
+    background: #111;
+    color: #0f0;
+    padding: 10px;
+    height: 300px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    font-family: monospace;
+    border: 1px solid #444;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 20px;
+    background: white;
+    color: black;
+}
+
+th, td {
+    border: 1px solid #999;
+    padding: 6px 10px;
+    text-align: left;
+}
+
+th {
+    background: #444;
+    color: white;
+}
+
+.detail-row {
+    background: #ddd;
+}
+</style>
+</head>
+<body>
+
+<h1>Receiver Unity Prefab Spawn Analyzer</h1>
+
+<div id="dropzone">Drag prefab files here</div>
+<div id="console" class="console"></div>
+
+<table>
+<thead>
+<tr>
+<th>section</th>
+<th>turrets</th>
+<th>drones</th>
+<th>enemies</th>
+<th>piles</th>
+<th>reward/enemy</th>
+<th>player</th>
+</tr>
+</thead>
+<tbody id="resultsBody"></tbody>
+</table>
+
+<script src="https://cdn.jsdelivr.net/npm/js-yaml@4.1.0/dist/js-yaml.min.js"></script>
+<script>
+const dropzone = document.getElementById('dropzone');
+const consoleEl = document.getElementById('console');
+const resultsBody = document.getElementById('resultsBody');
+
+const PREFIXES = {
+    item_pile: 'piles',
+    stationary_turret_fixed_spawn: 'turrets',
+    flying_shock_drone_spawn: 'drones',
+    player_start: 'player'
+};
+
+function log(msg) {
+    consoleEl.textContent += msg + '\n';
+    consoleEl.scrollTop = consoleEl.scrollHeight;
+}
+
+function classifyFloor(y) {
+    if (y >= 13.9) return 'top';
+    if (y >= 5.9) return 'middle';
+    return 'bottom';
+}
+
+function naturalCompare(a, b) {
+    return a.localeCompare(b, undefined, {
+        numeric: true,
+        sensitivity: 'base'
+    });
+}
+
+function addRow(label, objects, detail = false) {
+    const counts = {
+        turrets: 0,
+        drones: 0,
+        piles: 0,
+        player: 0
+    };
+
+    for (const obj of objects) {
+        counts[obj.kind]++;
+    }
+
+    counts.enemies = counts.turrets + counts.drones;
+
+	counts.rewardEnemy = counts.enemies > 0
+			? (counts.piles / counts.enemies).toFixed(2)
+			: '∞';
+
+    const tr = document.createElement('tr');
+
+    if (detail) {
+        tr.classList.add('detail-row');
+    }
+
+    const columns = [
+        label,
+        counts.turrets,
+        counts.drones,
+        counts.enemies,
+        counts.piles,
+        counts.rewardEnemy,
+        counts.player
+    ];
+
+    tr.innerHTML = columns
+        .map(value => `<td>${value}</td>`)
+        .join('');
+
+    resultsBody.appendChild(tr);
+}
+
+function splitDocuments(text) {
+    const regex = /^--- !u!(\d+) &(\d+)( stripped)?$/gm;
+    const matches = [...text.matchAll(regex)];
+    const docs = [];
+
+    for (let i = 0; i < matches.length; i++) {
+        const match = matches[i];
+
+        const start = match.index + match[0].length;
+        const end = i + 1 < matches.length
+            ? matches[i + 1].index
+            : text.length;
+
+        const yamlBody = text.slice(start, end).trim();
+
+        try {
+            const parsed = jsyaml.load(yamlBody, {
+                json: true
+            });
+
+            docs.push({
+                classId: Number(match[1]),
+                fileId: String(match[2]),
+                stripped: !!match[3],
+                data: parsed
+            });
+        }
+        catch (err) {
+            log('YAML PARSE ERROR: ' + err.message);
+        }
+    }
+
+    return docs;
+}
+
+function processPrefab(filename, text) {
+
+    filename = filename.replace(/\.prefab$/i, '');
+
+    const docs = splitDocuments(text);
+
+    const transforms = new Map();
+    const prefabInstances = new Map();
+
+    for (const doc of docs) {
+
+        if (doc.classId === 4 && doc.data?.Transform) {
+
+            const t = doc.data.Transform;
+
+            transforms.set(doc.fileId, {
+                fileId: doc.fileId,
+                localY: Number(t.m_LocalPosition?.y || 0),
+                parentId: String(t.m_Father?.fileID || '0')
+            });
+        }
+
+        if (doc.classId === 1001 && doc.data?.PrefabInstance) {
+
+            const p = doc.data.PrefabInstance;
+            const mods = p.m_Modification?.m_Modifications || [];
+
+            let objectName = null;
+            let localOffsetY = 0;
+
+            for (const mod of mods) {
+
+                if (mod.propertyPath === 'm_Name') {
+                    objectName = String(mod.value || '').trim();
+                }
+
+                if (mod.propertyPath === 'm_LocalPosition.y') {
+                    localOffsetY = Number(mod.value || 0);
+                }
+            }
+
+            prefabInstances.set(doc.fileId, {
+                fileId: doc.fileId,
+                name: objectName,
+                localOffsetY,
+                parentTransformId: String(
+                    p.m_Modification?.m_TransformParent?.fileID || '0'
+                )
+            });
+        }
+    }
+
+    function computeWorldY(transformId, indent = '') {
+
+        let total = 0;
+        let current = transformId;
+        let safety = 0;
+
+        log(`${indent}TRACE START ${transformId}`);
+
+        while (
+            current &&
+            current !== '0' &&
+            transforms.get(current)?.parentId !== '0' &&
+            safety < 1000
+        ) {
+
+            const transform = transforms.get(current);
+
+            if (!transform) {
+                log(`${indent}missing transform ${current}`);
+                break;
+            }
+
+            log(
+                `${indent}${current} localY=${transform.localY} parent=${transform.parentId}`
+            );
+
+            total += transform.localY;
+            current = transform.parentId;
+            safety++;
+        }
+
+        log(`${indent}TRACE TOTAL ${total}`);
+
+        return total;
+    }
+
+    const objects = [];
+
+    for (const prefab of prefabInstances.values()) {
+
+        if (!prefab.name) {
+            continue;
+        }
+
+        let matched = null;
+
+        for (const prefix of Object.keys(PREFIXES)) {
+            if (prefab.name.startsWith(prefix)) {
+                matched = prefix;
+                break;
+            }
+        }
+
+        if (!matched) {
+            continue;
+        }
+
+        log('----------------------------------------');
+        log(`OBJECT ${prefab.name}`);
+        log(`prefab local y ${prefab.localOffsetY}`);
+        log(`parent transform ${prefab.parentTransformId}`);
+
+        const parentY = computeWorldY(
+            prefab.parentTransformId,
+            '  '
+        );
+
+        const worldY = prefab.localOffsetY + parentY;
+
+        log(`FINAL WORLD Y ${worldY}`);
+        log('----------------------------------------');
+
+        objects.push({
+            kind: PREFIXES[matched],
+            y: worldY,
+            floor: classifyFloor(worldY)
+        });
+    }
+
+    addRow(`${filename} all`, objects);
+    addRow(`${filename} top`, objects.filter(x => x.floor === 'top'), true);
+    addRow(`${filename} middle`, objects.filter(x => x.floor === 'middle'), true);
+    addRow(`${filename} bottom`, objects.filter(x => x.floor === 'bottom'), true);
+}
+
+async function handleFiles(files) {
+
+    resultsBody.innerHTML = '';
+    consoleEl.textContent = '';
+
+    const prefabFiles = [...files]
+        .filter(x => x.name.toLowerCase().endsWith('.prefab'))
+        .sort((a, b) => naturalCompare(a.name, b.name));
+
+    log(`Dropped ${files.length} files`);
+    log(`Prefab files: ${prefabFiles.length}`);
+
+    for (const file of prefabFiles) {
+
+        try {
+            const text = await file.text();
+            processPrefab(file.name, text);
+        }
+        catch (err) {
+            log(`ERROR ${file.name}: ${err.message}`);
+            console.error(err);
+        }
+    }
+}
+
+dropzone.addEventListener('dragover', e => {
+    e.preventDefault();
+    dropzone.classList.add('dragover');
+});
+
+dropzone.addEventListener('dragleave', () => {
+    dropzone.classList.remove('dragover');
+});
+
+dropzone.addEventListener('drop', e => {
+    e.preventDefault();
+    dropzone.classList.remove('dragover');
+    handleFiles(e.dataTransfer.files);
+});
+</script>
+
+</body>
+</html>
